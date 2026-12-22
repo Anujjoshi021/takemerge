@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 AUDIO_EXTENSIONS = {
     ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif",
@@ -448,6 +448,63 @@ def _concat_wavs(parts: Sequence[Path], out: Path, workdir: Path) -> None:
     )
 
 
+def _trim_to_segments(path: Path, out: Path,
+                      segments: Sequence[tuple[float, float]]) -> None:
+    """Write only ``segments`` of ``path`` to ``out``, concatenated."""
+    ffmpeg, _ = require_ffmpeg()
+    if len(segments) <= 1:
+        start, end = segments[0] if segments else (0.0, probe_duration(path))
+        _run_checked(
+            [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(path), "-vn",
+             "-af", f"atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,aresample=48000",
+             "-ac", "2", "-c:a", "pcm_s16le", str(out)],
+            "Trimming audio",
+        )
+        return
+    labels = "".join(f"[s{i}]" for i in range(len(segments)))
+    graph = [f"[0:a]aresample=48000,asplit={len(segments)}{labels}"]
+    trimmed = []
+    for i, (start, end) in enumerate(segments):
+        graph.append(f"[s{i}]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[t{i}]")
+        trimmed.append(f"[t{i}]")
+    graph.append(f"{''.join(trimmed)}concat=n={len(segments)}:v=0:a=1[out]")
+    _run_checked(
+        [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(path), "-vn",
+         "-filter_complex", ";".join(graph), "-map", "[out]",
+         "-ac", "2", "-c:a", "pcm_s16le", str(out)],
+        "Trimming audio",
+    )
+
+
+def tighten_silences_in_file(path: Path, out: Path, target_pause: float = 0.33,
+                             silence_threshold_db: float = -45.0) -> float:
+    """Second dead-air pass on an already-joined/mastered file.
+
+    Why this exists (Issue #1): the per-part pass detects silence in the
+    *raw* parts. Pauses filled with room tone above the threshold are not
+    detected there, but the voice-clean denoise then pushes that room tone
+    below the threshold — so a long pause can survive into the master even
+    though every raw part was tightened. Re-detecting on the mastered audio
+    (the exact signal listeners hear, at the exact threshold QC uses) and
+    shortening only detected silence closes that gap. The target pause is
+    kept centred in each gap, so soft word endings keep ~target/2 of pad
+    on each side and spoken content is never removed.
+
+    Returns seconds of silence removed (0.0 if nothing needed tightening,
+    in which case ``out`` is not written).
+    """
+    duration = probe_duration(path)
+    silences = detect_silences(path, duration, silence_threshold_db,
+                               min_duration=min(0.25, target_pause))
+    segments = compute_keep_segments(duration, silences, target_pause)
+    kept = sum(end - start for start, end in segments)
+    removed = max(0.0, duration - kept)
+    if removed < 0.02:
+        return 0.0
+    _trim_to_segments(path, out, segments)
+    return removed
+
+
 def _master_loudnorm(joined: Path, out: Path, preset: Preset) -> Loudness:
     """Two-pass loudnorm: measure, then apply with measured values."""
     ffmpeg, _ = require_ffmpeg()
@@ -531,7 +588,23 @@ def merge_parts(parts: Sequence[Path], output: Path, preset: Preset,
 
         joined = workdir / "joined.wav"
         _concat_wavs(processed, joined, workdir)
-        _master_loudnorm(joined, output, preset)
+        mastered = workdir / "mastered.wav"
+        _master_loudnorm(joined, mastered, preset)
+        # Second dead-air pass (Issue #1): denoise can reveal long pauses
+        # that raw-part detection missed. Tighten on the mastered signal,
+        # then re-master so loudness/peak targets still hold exactly.
+        # Bounded loop: each pass only shortens detected silence.
+        for pass_no in range(3):
+            tightened = workdir / f"tightened-{pass_no}.wav"
+            removed = tighten_silences_in_file(
+                mastered, tightened, target_pause, silence_threshold_db)
+            if removed < 0.02:
+                break
+            kept_total -= removed
+            remastered = workdir / f"remastered-{pass_no}.wav"
+            _master_loudnorm(tightened, remastered, preset)
+            mastered = remastered
+        shutil.copyfile(mastered, output)
 
     mp3_path: Optional[Path] = None
     if make_mp3:

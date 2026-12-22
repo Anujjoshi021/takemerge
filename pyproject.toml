@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "takemerge"
-version = "0.1.0"
+version = "0.1.1"
 description = "Record in parts. Publish as one. Gain-matched joining, gentle silence tightening and loudness mastering for multi-part voiceovers."
 readme = "README.md"
 requires-python = ">=3.10"

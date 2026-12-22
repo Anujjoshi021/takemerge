@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from takemerge.core import (  # noqa: E402
     PRESETS,
     PartAnalysis,
+    __version__,
     SilenceSpan,
     compute_gains,
     compute_keep_segments,
@@ -182,6 +183,86 @@ class TestIntegrationMerge(unittest.TestCase):
             report = json.loads(json_path.read_text())
             self.assertEqual(len(report["parts"]), 3)
             self.assertIn("PASS", md_path.read_text())
+
+
+
+class TestVersion(unittest.TestCase):
+    def test_version_matches_release(self):
+        self.assertEqual(__version__, "0.1.1")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                     "ffmpeg/ffprobe not installed")
+class TestSecondDeadAirPass(unittest.TestCase):
+    """Regression tests for Issue #1: leftover pauses >= 0.5s in the master."""
+
+    def _silences_at_least(self, path, seconds=0.5, threshold_db=-45.0):
+        from takemerge.core import detect_silences, probe_duration
+        duration = probe_duration(path)
+        return [s for s in detect_silences(path, duration, threshold_db,
+                                           min_duration=0.25)
+                if s.duration >= seconds]
+
+    def test_tighten_silences_in_file_removes_long_pause(self):
+        from takemerge.core import probe_duration, tighten_silences_in_file
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "in.wav"
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=1.5:sample_rate=48000",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.9",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=1.5:sample_rate=48000",
+                "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(src),
+            ], check=True, capture_output=True, text=True)
+            self.assertEqual(len(self._silences_at_least(src)), 1)
+            out = tmp_path / "out.wav"
+            removed = tighten_silences_in_file(src, out, target_pause=0.33)
+            self.assertGreater(removed, 0.4)
+            self.assertEqual(self._silences_at_least(out), [])
+            self.assertAlmostEqual(probe_duration(out), 3.33, delta=0.15)
+
+    def test_no_long_pause_is_a_noop(self):
+        from takemerge.core import tighten_silences_in_file
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "in.wav"
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=2:sample_rate=48000",
+                "-c:a", "pcm_s16le", str(src),
+            ], check=True, capture_output=True, text=True)
+            out = tmp_path / "out.wav"
+            self.assertEqual(tighten_silences_in_file(src, out), 0.0)
+            self.assertFalse(out.exists())
+
+    def test_merge_output_has_no_long_pauses(self):
+        """Room-tone-filled pause must not survive the master (Issue #1).
+
+        Pause noise sits above the -45 dB raw-part threshold (pass 1
+        misses it); voice-clean denoise pushes it below threshold in
+        the master, where the second pass must catch it.
+        """
+        from takemerge.core import merge_parts
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            part = tmp_path / "part1.wav"
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=2:sample_rate=48000",
+                "-f", "lavfi", "-i",
+                "anoisesrc=color=white:duration=1.2:sample_rate=48000:amplitude=0.01",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=2:sample_rate=48000",
+                "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map", "[out]", "-ac", "1", "-c:a", "pcm_s16le", str(part),
+            ], check=True, capture_output=True, text=True)
+            out = tmp_path / "merged.wav"
+            result = merge_parts([part], out, PRESETS["youtube"],
+                                 target_pause=0.33, clean="gentle",
+                                 make_mp3=False)
+            self.assertTrue(result.qc_pass)
+            self.assertEqual(self._silences_at_least(out), [])
 
 
 if __name__ == "__main__":

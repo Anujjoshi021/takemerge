@@ -1,5 +1,9 @@
 # TakeMerge
 
+[![CI](https://github.com/Anujjoshi021/takemerge/actions/workflows/ci.yml/badge.svg)](https://github.com/Anujjoshi021/takemerge/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+
 **Record in parts. Publish as one.**
 
 You record your voiceover in pieces — `part1`, `part2`, … `part12`, an intro,
@@ -22,7 +26,8 @@ It:
    loudness is measured and matched to the median part, so a quiet take
    isn't buried under a loud one. This is the step plain joiners skip.
 3. **Gently tightens over-long silences** to a natural pause
-   (default 0.33s). It only ever shortens detected silence — **spoken
+   (default 0.33s), including a second dead-air pass on the mastered
+   audio so room-tone pauses revealed by denoise cannot survive. It only ever shortens detected silence — **spoken
    content and repeated lines are never cut**. Those decisions stay yours.
 4. **Optionally cleans the voice** — gentle high-pass, light denoise,
    de-essing and soft compression (`--clean gentle|strong|off`).
@@ -45,19 +50,14 @@ First install ffmpeg if you don't have it:
 | Ubuntu/Debian | `sudo apt install ffmpeg` |
 | Windows | `winget install Gyan.FFmpeg` (then reopen your terminal) |
 
-Then:
-
-```bash
-pip install takemerge
-takemerge doctor   # verifies Python, ffmpeg and required filters
-```
-
-From source:
+Then install from source (PyPI release is planned; until then this is the
+supported route):
 
 ```bash
 git clone https://github.com/Anujjoshi021/takemerge.git
 cd takemerge
 pip install -e .
+takemerge doctor   # verifies Python, ffmpeg and required filters
 ```
 
 ## Quickstart
@@ -111,6 +111,23 @@ QC report: merged.qc.md
 Note `part2` — recorded ~12 LU quieter than `part1` — was lifted +6.10 dB
 and `part1` pulled down −5.80 dB *before* joining, so the final master
 doesn't have one buried section.
+
+## Real-world test
+
+TakeMerge is dogfooded on real multi-part YouTube voiceovers. On an
+8-part, ~10-minute commentary voiceover recorded in separate takes
+(597.99s of raw parts):
+
+- Parts were ordered automatically; one part recorded ~2.7 dB louder
+  than the rest (−20.47 LUFS vs ≈−23 LUFS) was gain-matched down
+  **−2.66 dB** before joining.
+- **31.30s** of over-long silence was tightened to natural pauses.
+- Final master: **566.69s, −14.00 LUFS, −1.51 dBTP, QC PASS**, with
+  **zero pauses ≥ 0.5s** remaining (ffmpeg `silencedetect` at −45 dB).
+- That test also found a real bug — 3 leftover pauses in v0.1.0 —
+  tracked publicly as
+  [Issue #1](https://github.com/Anujjoshi021/takemerge/issues/1) and
+  fixed in v0.1.1 with a second dead-air pass on the mastered audio.
 
 ## Presets
 
