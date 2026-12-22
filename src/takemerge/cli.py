@@ -107,7 +107,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
     print(f"\nMerging with preset '{preset.name}' "
           f"({preset.target_lufs} LUFS, ceiling {preset.true_peak_dbtp} dBTP), "
-          f"pause {args.pause}s, clean={clean} …")
+          f"pause {args.pause}s, clean={clean}, "
+          f"crossfade={args.crossfade_ms}ms, chapters={'on' if args.chapters else 'off'} …")
     result = merge_parts(
         parts,
         Path(args.output),
@@ -116,6 +117,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
         clean=clean,
         make_mp3=args.mp3,
         silence_threshold_db=args.silence_threshold,
+        crossfade_ms=args.crossfade_ms,
+        chapters=args.chapters,
     )
 
     print("\nParts:")
@@ -133,6 +136,12 @@ def cmd_merge(args: argparse.Namespace) -> int:
           f"{result.silence_removed_seconds:.2f}s of long silence tightened)")
     print(f"Final loudness: {result.final_integrated_lufs} LUFS "
           f"(target {result.target_lufs}), true peak {result.final_true_peak_dbtp} dBTP")
+    if result.chapters:
+        print(f"Chapters: {len(result.chapters)} embedded in WAV/MP3 metadata")
+        for chapter in result.chapters:
+            print(f"  {chapter['index']:>2}. {chapter['start_seconds']:8.2f}s  {chapter['title']}")
+        if result.chapters_txt:
+            print(f"Chapter files: {result.chapters_txt}\n               {result.chapters_json}")
     print(f"QC: {'PASS ✅' if result.qc_pass else 'FAIL ❌'}")
     for note in result.qc_notes:
         print(f"  - {note}")
@@ -183,6 +192,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Disable voice cleaning entirely.")
     merge.add_argument("--mp3", action=argparse.BooleanOptionalAction, default=True,
                        help="Also write an MP3 next to the WAV (default: on; --no-mp3 to skip).")
+    merge.add_argument("--crossfade-ms", type=int, default=40, metavar="MS",
+                       help="Crossfade at each part join in milliseconds "
+                            "(default: 40 — smooths clicks without overlapping "
+                            "speech; 0 disables).")
+    merge.add_argument("--chapters", action=argparse.BooleanOptionalAction,
+                       default=True,
+                       help="Embed part-boundary chapters in WAV/MP3 metadata "
+                            "and export .chapters.txt/.json (default: on; "
+                            "--no-chapters to skip).")
     merge.add_argument("--report", nargs="?", const="auto", default="auto", metavar="PREFIX",
                        help="QC report prefix (default: <output>.qc.json/.md).")
     merge.add_argument("--no-report", action="store_true", help="Skip the QC report.")

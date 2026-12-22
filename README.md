@@ -31,11 +31,20 @@ It:
    content and repeated lines are never cut**. Those decisions stay yours.
 4. **Optionally cleans the voice** — gentle high-pass, light denoise,
    de-essing and soft compression (`--clean gentle|strong|off`).
-5. **Masters loudness properly** — two-pass EBU R128 loudnorm to your
+5. **Crossfades the joins** — a short 40 ms crossfade by default
+   (`--crossfade-ms`, `0` disables) smooths clicks and room-tone steps
+   between parts without overlapping speech.
+6. **Masters loudness properly** — two-pass EBU R128 loudnorm to your
    platform's target with a true-peak ceiling. WAV master + MP3.
-6. **Writes a QC report** (Markdown + JSON): per-part duration, input LUFS,
-   gain applied, long silences, warnings, and a final PASS/FAIL against
-   the loudness/peak target.
+7. **Writes chapter markers** from part boundaries (`--chapters`,
+   on by default): embedded in the MP3 (ID3 chapters) and WAV
+   (RIFF cue points), plus `<name>.chapters.txt` for YouTube
+   descriptions and `<name>.chapters.json` (Podcasting 2.0 style).
+   Titles come from your file names — name parts `intro.wav`,
+   `main_topic.wav`, `outro.wav` and the chapters name themselves.
+8. **Writes a QC report** (Markdown + JSON): per-part duration, input LUFS,
+   gain applied, long silences, chapters, warnings, and a final
+   PASS/FAIL against the loudness/peak target.
 
 Zero Python dependencies: Python 3.10+ standard library plus the system
 `ffmpeg`/`ffprobe` you probably already have.
@@ -69,8 +78,14 @@ takemerge analyze recordings/
 # 2. Merge + master for YouTube (-14 LUFS)
 takemerge merge recordings/ -o voiceover.wav --preset youtube
 
-# Podcast loudness, no voice cleaning, WAV only
+# Podcast loudness, no voice cleaning, WAV only (chapters still embedded)
 takemerge merge recordings/ -o episode.wav --preset podcast --no-clean --no-mp3
+
+# No crossfade, no chapters — plain joins like v0.1
+takemerge merge recordings/ -o voiceover.wav --crossfade-ms 0 --no-chapters
+
+# Longer, gentler joins for music beds / ambience parts
+takemerge merge recordings/ -o voiceover.wav --crossfade-ms 250
 
 # Explicit files, custom pause, exact order from a manifest
 takemerge merge intro.wav part1.wav part2.wav outro.wav -o final.wav --pause 0.4
@@ -92,7 +107,7 @@ $ takemerge merge demo-parts -o merged.wav --preset youtube
    2. part2.wav
    3. part10.wav
 
-Merging with preset 'youtube' (-14.0 LUFS, ceiling -1.5 dBTP), pause 0.33s, clean=gentle …
+Merging with preset 'youtube' (-14.0 LUFS, ceiling -1.5 dBTP), pause 0.33s, clean=gentle, crossfade=40ms, chapters=on …
 
 Parts:
    1. part1.wav — 5.00s, -28.63 LUFS in, gain -5.80 dB, 1 long silence(s)
@@ -101,8 +116,14 @@ Parts:
 
 Output: merged.wav
         merged.mp3
-Duration: 9.99s (inputs 15.00s, 5.01s of long silence tightened)
-Final loudness: -13.98 LUFS (target -14.0), true peak -11.89 dBTP
+Duration: 9.91s (inputs 15.00s, 5.01s of long silence tightened)
+Final loudness: -14.01 LUFS (target -14.0), true peak -11.91 dBTP
+Chapters: 3 embedded in WAV/MP3 metadata
+   1.     0.00s  Part 1
+   2.     3.29s  Part 2
+   3.     6.58s  Part 3
+Chapter files: merged.chapters.txt
+               merged.chapters.json
 QC: PASS ✅
 QC report: merged.qc.md
            merged.qc.json
@@ -124,6 +145,11 @@ TakeMerge is dogfooded on real multi-part YouTube voiceovers. On an
 - **31.30s** of over-long silence was tightened to natural pauses.
 - Final master: **566.69s, −14.00 LUFS, −1.51 dBTP, QC PASS**, with
   **zero pauses ≥ 0.5s** remaining (ffmpeg `silencedetect` at −45 dB).
+- Re-run with v0.2.0 (40 ms join crossfades + chapters): **566.45s,
+  −14.00 LUFS, −1.51 dBTP, QC PASS, zero pauses ≥ 0.5s**, with
+  **8 chapters** embedded in both the WAV (cue points) and MP3
+  (ID3 chapters) at the true part boundaries
+  (00:00, 01:08, 02:32, 04:12, 04:51, 05:42, 06:25, 08:45).
 - That test also found a real bug — 3 leftover pauses in v0.1.0 —
   tracked publicly as
   [Issue #1](https://github.com/Anujjoshi021/takemerge/issues/1) and
@@ -149,7 +175,8 @@ Override with `--target-lufs` and `--true-peak`.
 | `takemerge merge <parts…> -o out.wav` | Gain-match, tighten, clean, join, master, QC report |
 
 Useful flags: `--preset`, `--pause SECONDS`, `--clean off|gentle|strong`,
-`--no-clean`, `--mp3/--no-mp3`, `--report [PREFIX]`, `--no-report`,
+`--no-clean`, `--mp3/--no-mp3`, `--crossfade-ms MS` (default 40, `0`
+disables), `--chapters/--no-chapters`, `--report [PREFIX]`, `--no-report`,
 `--order FILE`, `--dry-run`, `--silence-threshold DB`.
 Run `takemerge merge --help` for the full list.
 
@@ -189,11 +216,32 @@ checking for a clipped part fixes it.
 **Does it need an internet connection or an account?**
 No. Everything runs locally with ffmpeg.
 
+**Will the crossfade overlap my words?**
+Not with the default. Parts keep a small silence pad at each edge, and
+the 40 ms default crossfade sits inside that pad — it only smooths the
+join. If your parts start mid-word with no pad, use `--crossfade-ms 0`.
+Longer fades (100-500 ms) suit music/ambience parts.
+
+**Where do chapters show up?**
+In podcast apps that read ID3 chapters (from the MP3), in audio editors
+that read WAV cue markers, and in the exported `.chapters.txt`
+(paste into a YouTube description) / `.chapters.json` files. Chapter
+starts are corrected for any silence tightening, so they point at the
+real part boundaries in the finished file.
+
+**Long merge fails / temp space errors?**
+Processed WAV copies live in your temp directory. On machines with a
+small `/tmp`, point `TMPDIR` at a larger disk:
+`TMPDIR=/path/with/space takemerge merge ...`
+`takemerge doctor` reports temp free space, and merges preflight-check
+it before starting.
+
 ## Roadmap
 
-- [ ] Per-part crossfades at joins (optional, off by default)
+- [x] Per-part crossfades at joins (`--crossfade-ms`, shipped in v0.2.0)
+- [x] Chapter markers from part boundaries (shipped in v0.2.0)
+- [ ] PyPI release (`pip install takemerge`)
 - [ ] Loudness-range (LRA) reporting and optional gentle levelling
-- [ ] Chapter markers from part boundaries (podcast chapters)
 - [ ] `--watch` folder mode for record-and-drop workflows
 - [ ] Windows/macOS packaged binaries for non-Python creators
 

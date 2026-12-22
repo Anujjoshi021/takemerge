@@ -4,6 +4,40 @@ All notable changes to TakeMerge are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- **Join crossfades** (`--crossfade-ms`, default 40 ms, `0` disables,
+  max 2000 ms). A short triangular crossfade at each part join smooths
+  clicks and room-tone steps. The default is far shorter than the
+  silence kept at part edges, so speech is not overlapped in normal
+  multi-part recordings.
+- **Chapter markers from part boundaries** (`--chapters` /
+  `--no-chapters`, on by default). Chapters are embedded in the MP3
+  (ID3 chapters) and WAV (RIFF cue points with labels) metadata, and
+  exported next to the master as `<name>.chapters.txt` (YouTube
+  timestamp format) and `<name>.chapters.json` (Podcasting 2.0 style).
+  Titles come from part file names (`intro.wav` -> "Intro",
+  `part3.wav` -> "Part 3"). Chapter starts stay accurate when the
+  dead-air pass removes silence: timestamps are mapped through the
+  kept segments instead of drifting.
+- QC report now lists the join crossfade and a chapter table; the CLI
+  prints chapter starts after merging.
+- `takemerge doctor` also checks the `acrossfade` filter and reports
+  temp-directory free space.
+
+### Changed
+- PyPI-ready packaging polish: Beta status, Python 3.10-3.13 and
+  OS-independent classifiers, chapter/crossfade keywords, changelog
+  URL, explicit license file, and a `MANIFEST.in` so the sdist ships
+  tests, examples and project docs. Wheel + sdist build clean and pass
+  `twine check` (PyPI upload itself is still pending).
+
+### Fixed
+- Long merges on machines with a small `/tmp` now fail early with a
+  clear message (free space vs estimated need, and the `TMPDIR`
+  workaround) instead of dying mid-merge.
+
 ## [0.1.1] - 2026-12-22
 
 ### Fixed

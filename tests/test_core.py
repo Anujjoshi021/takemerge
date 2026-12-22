@@ -13,6 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from takemerge.core import (  # noqa: E402
     PRESETS,
+    build_chapters,
+    chapter_title_for_part,
+    format_timestamp,
+    map_timestamp_through_segments,
+    write_chapter_files,
+    write_ffmetadata,
     PartAnalysis,
     __version__,
     SilenceSpan,
@@ -188,7 +194,7 @@ class TestIntegrationMerge(unittest.TestCase):
 
 class TestVersion(unittest.TestCase):
     def test_version_matches_release(self):
-        self.assertEqual(__version__, "0.1.1")
+        self.assertEqual(__version__, "0.2.0")
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
@@ -263,6 +269,112 @@ class TestSecondDeadAirPass(unittest.TestCase):
                                  make_mp3=False)
             self.assertTrue(result.qc_pass)
             self.assertEqual(self._silences_at_least(out), [])
+
+
+class TestChapters(unittest.TestCase):
+    def test_titles_from_filenames(self):
+        self.assertEqual(chapter_title_for_part(Path("intro.wav"), 1), "Intro")
+        self.assertEqual(chapter_title_for_part(Path("main_topic.wav"), 2), "Main topic")
+        self.assertEqual(chapter_title_for_part(Path("big_3.mp3"), 3), "Part 3")
+        self.assertEqual(chapter_title_for_part(Path("part10.wav"), 10), "Part 10")
+
+    def test_timestamp_format(self):
+        self.assertEqual(format_timestamp(0), "00:00")
+        self.assertEqual(format_timestamp(65), "01:05")
+        self.assertEqual(format_timestamp(3661), "01:01:01")
+
+    def test_build_chapters_clamps_and_ends(self):
+        chapters = build_chapters(
+            [Path("intro.wav"), Path("outro.wav")], [0.0, 12.5], 20.0)
+        self.assertEqual([(c.start_seconds, c.end_seconds) for c in chapters],
+                         [(0.0, 12.5), (12.5, 20.0)])
+        self.assertEqual([c.title for c in chapters], ["Intro", "Outro"])
+
+    def test_map_timestamp_through_removed_silence(self):
+        segments = [(0.0, 4.0), (6.0, 10.0)]  # 2s removed at 4-6s
+        self.assertEqual(map_timestamp_through_segments(2.0, segments), 2.0)
+        self.assertEqual(map_timestamp_through_segments(5.0, segments), 4.0)
+        self.assertEqual(map_timestamp_through_segments(8.0, segments), 6.0)
+
+    def test_chapter_files_and_ffmetadata(self):
+        chapters = build_chapters(
+            [Path("intro.wav"), Path("main; topic.wav")], [0.0, 61.0], 120.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "episode.wav"
+            txt_path, json_path = write_chapter_files(chapters, out)
+            self.assertEqual(txt_path.name, "episode.chapters.txt")
+            self.assertIn("00:00 Intro", txt_path.read_text())
+            self.assertIn("01:01 Main; topic", txt_path.read_text())
+            payload = json.loads(json_path.read_text())
+            self.assertEqual(len(payload["chapters"]), 2)
+            self.assertEqual(payload["chapters"][1]["startTime"], 61.0)
+            meta = write_ffmetadata(chapters, Path(tmp) / "chapters.ffmetadata")
+            text = meta.read_text()
+            self.assertIn("START=61000", text)
+            self.assertIn(r"title=Main\; topic", text)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                     "ffmpeg/ffprobe not installed")
+class TestCrossfadeAndChapterEmbedding(unittest.TestCase):
+    def _tone(self, path, freq=220, seconds=2):
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-nostdin", "-y", "-f", "lavfi",
+            "-i", f"sine=frequency={freq}:duration={seconds}:sample_rate=48000",
+            "-ac", "2", "-c:a", "pcm_s16le", str(path),
+        ], check=True, capture_output=True, text=True)
+
+    def _probe_chapters(self, path):
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_chapters", "-of", "json", str(path)],
+            check=True, capture_output=True, text=True)
+        return json.loads(proc.stdout).get("chapters", [])
+
+    def test_crossfade_shortens_join_by_fade_length(self):
+        from takemerge.core import _join_wavs, probe_duration
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            a, b = tmp_path / "a.wav", tmp_path / "b.wav"
+            self._tone(a, 220)
+            self._tone(b, 330)
+            plain, faded = tmp_path / "plain.wav", tmp_path / "faded.wav"
+            _join_wavs([a, b], plain, tmp_path, crossfade_ms=0)
+            _join_wavs([a, b], faded, tmp_path, crossfade_ms=500)
+            self.assertAlmostEqual(probe_duration(plain), 4.0, delta=0.05)
+            self.assertAlmostEqual(probe_duration(faded), 3.5, delta=0.05)
+
+    def test_merge_embeds_chapters_in_wav_and_mp3(self):
+        from takemerge.core import merge_parts
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            intro, outro = tmp_path / "intro.wav", tmp_path / "outro.wav"
+            self._tone(intro, 220, seconds=3)
+            self._tone(outro, 330, seconds=3)
+            out = tmp_path / "merged.wav"
+            result = merge_parts([intro, outro], out, PRESETS["podcast"],
+                                 clean="off", make_mp3=True,
+                                 crossfade_ms=40, chapters=True)
+            self.assertTrue(result.qc_pass)
+            self.assertEqual(result.crossfade_ms, 40)
+            self.assertEqual(len(result.chapters), 2)
+            self.assertEqual(result.chapters[0]["start_seconds"], 0.0)
+            self.assertGreater(result.chapters[1]["start_seconds"], 2.0)
+            self.assertTrue(Path(result.chapters_txt).is_file())
+            self.assertTrue(Path(result.chapters_json).is_file())
+            for media in (out, Path(result.output_mp3)):
+                chapters = self._probe_chapters(media)
+                self.assertEqual(len(chapters), 2, f"chapters missing in {media}")
+                self.assertEqual(chapters[0]["tags"]["title"], "Intro")
+                self.assertEqual(chapters[1]["tags"]["title"], "Outro")
+
+    def test_invalid_crossfade_rejected(self):
+        from takemerge.core import TakeMergeError, merge_parts
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "part1.wav"
+            self._tone(part)
+            with self.assertRaises(TakeMergeError):
+                merge_parts([part], Path(tmp) / "out.wav", PRESETS["youtube"],
+                            crossfade_ms=5000)
 
 
 if __name__ == "__main__":

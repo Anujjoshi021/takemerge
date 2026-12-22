@@ -1,0 +1,4 @@
+include README.md LICENSE CHANGELOG.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md
+recursive-include tests *.py
+recursive-include examples *.py *.md
+prune src/takemerge.egg-info

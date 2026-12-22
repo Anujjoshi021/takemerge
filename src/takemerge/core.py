@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
 import shutil
 import statistics
 import subprocess
@@ -22,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 AUDIO_EXTENSIONS = {
     ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".aif",
@@ -30,6 +31,8 @@ AUDIO_EXTENSIONS = {
 
 MAX_GAIN_DB = 12.0
 EDGE_KEEP_SECONDS = 0.10  # silence kept at the very start/end of a part
+DEFAULT_CROSSFADE_MS = 40
+MAX_CROSSFADE_MS = 2000
 
 
 class TakeMergeError(Exception):
@@ -50,6 +53,162 @@ PRESETS: dict[str, Preset] = {
     "shorts": Preset("shorts", -14.0, -1.5, "Shorts / Reels / TikTok"),
     "broadcast": Preset("broadcast", -23.0, -1.0, "EBU R128 broadcast"),
 }
+
+
+# --------------------------------------------------------------------------
+# Chapters
+# --------------------------------------------------------------------------
+
+@dataclass
+class Chapter:
+    index: int
+    title: str
+    start_seconds: float
+    end_seconds: float
+    source_part: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def chapter_title_for_part(path: Path, index: int) -> str:
+    """Human title from a part file name (``big_1`` -> ``Part 1`` style
+    names stay readable; descriptive names are kept)."""
+    stem = re.sub(r"[_\-]+", " ", path.stem).strip()
+    stem = re.sub(r"\s+", " ", stem)
+    if not stem:
+        return f"Part {index}"
+    # Purely generic stems read better numbered than as raw file names.
+    if re.fullmatch(r"(?i)(part|take|segment|chapter|audio|recording|big) ?\d+", stem):
+        return f"Part {index}"
+    return stem[:1].upper() + stem[1:]
+
+
+def format_timestamp(seconds: float) -> str:
+    """YouTube/podcast chapter timestamp: MM:SS, or HH:MM:SS past an hour."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def build_chapters(parts: Sequence[Path], starts: Sequence[float],
+                   final_duration: float) -> list[Chapter]:
+    chapters: list[Chapter] = []
+    clamped: list[float] = []
+    for i, start in enumerate(starts):
+        value = 0.0 if i == 0 else min(max(start, clamped[-1] + 0.001),
+                                        max(0.0, final_duration - 0.001))
+        clamped.append(round(value, 3))
+    for i, (part, start) in enumerate(zip(parts, clamped)):
+        end = clamped[i + 1] if i + 1 < len(clamped) else round(final_duration, 3)
+        chapters.append(Chapter(
+            index=i + 1,
+            title=chapter_title_for_part(part, i + 1),
+            start_seconds=start,
+            end_seconds=max(start, end),
+            source_part=part.name,
+        ))
+    return chapters
+
+
+def _ffmetadata_escape(text: str) -> str:
+    return (text.replace("\\", "\\\\").replace("=", "\\=")
+            .replace(";", "\\;").replace("#", "\\#")
+            .replace("\n", " "))
+
+
+def write_ffmetadata(chapters: Sequence[Chapter], path: Path) -> Path:
+    lines = [";FFMETADATA1", "title=TakeMerge master", ""]
+    for chapter in chapters:
+        lines += [
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={int(round(chapter.start_seconds * 1000))}",
+            f"END={int(round(chapter.end_seconds * 1000))}",
+            f"title={_ffmetadata_escape(chapter.title)}",
+            "",
+        ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def write_wav_cue_chapters(wav: Path, chapters: Sequence[Chapter]) -> bool:
+    """Embed chapters in a WAV as standard RIFF ``cue`` points with
+    ``LIST/adtl`` labels (ffmpeg's WAV muxer drops chapter metadata, but
+    cue markers are what audio editors and ffprobe read). Returns False
+    for non-RIFF/RF64 files, where txt/JSON/MP3 chapters still apply."""
+    data = bytearray(wav.read_bytes())
+    if len(data) < 44 or data[0:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return False
+    if len(data) > 0xFFFFFF00:
+        return False
+    sample_rate = 48000
+    offset = 12
+    while offset + 8 <= len(data):
+        chunk_id = bytes(data[offset:offset + 4])
+        chunk_size = struct.unpack_from("<I", data, offset + 4)[0]
+        if chunk_id == b"fmt " and chunk_size >= 8:
+            sample_rate = struct.unpack_from("<I", data, offset + 12)[0] or sample_rate
+            break
+        offset += 8 + chunk_size + (chunk_size % 2)
+
+    cue = b"cue " + struct.pack("<I", 4 + 24 * len(chapters))
+    cue += struct.pack("<I", len(chapters))
+    for chapter in chapters:
+        sample = int(round(chapter.start_seconds * sample_rate))
+        cue += struct.pack("<II4sIII", chapter.index, sample, b"data", 0, 0, sample)
+    adtl = b"adtl"
+    for chapter in chapters:
+        text = chapter.title.encode("utf-8") + b"\x00"
+        if len(text) % 2:
+            text += b"\x00"
+        adtl += b"labl" + struct.pack("<I", 4 + len(text))
+        adtl += struct.pack("<I", chapter.index) + text
+    list_chunk = b"LIST" + struct.pack("<I", len(adtl)) + adtl
+    data += cue + list_chunk
+    struct.pack_into("<I", data, 4, len(data) - 8)
+    wav.write_bytes(bytes(data))
+    return True
+
+
+def write_chapter_files(chapters: Sequence[Chapter],
+                        output: Path) -> tuple[Path, Path]:
+    """Export ``<stem>.chapters.txt`` (YouTube format) and
+    ``<stem>.chapters.json`` (Podcasting 2.0 style) next to the master."""
+    txt_path = output.with_suffix(".chapters.txt")
+    json_path = output.with_suffix(".chapters.json")
+    txt_path.write_text(
+        "".join(f"{format_timestamp(c.start_seconds)} {c.title}\n" for c in chapters),
+        encoding="utf-8",
+    )
+    payload = {
+        "version": "1.2.0",
+        "chapters": [
+            {"startTime": c.start_seconds, "endTime": c.end_seconds,
+             "title": c.title}
+            for c in chapters
+        ],
+    }
+    json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return txt_path, json_path
+
+
+def map_timestamp_through_segments(timestamp: float,
+                                   segments: Sequence[tuple[float, float]]) -> float:
+    """Map a time in the original audio to its time after only
+    ``segments`` are kept (used to keep chapter starts accurate when the
+    dead-air pass removes silence)."""
+    kept_before = 0.0
+    for start, end in segments:
+        if timestamp <= start:
+            return kept_before
+        if timestamp < end:
+            return kept_before + (timestamp - start)
+        kept_before += end - start
+    return kept_before
 
 
 # --------------------------------------------------------------------------
@@ -448,6 +607,43 @@ def _concat_wavs(parts: Sequence[Path], out: Path, workdir: Path) -> None:
     )
 
 
+def _join_wavs(parts: Sequence[Path], out: Path, workdir: Path,
+               crossfade_ms: int = DEFAULT_CROSSFADE_MS) -> None:
+    """Join processed parts, optionally with a short equal-power-style
+    triangular crossfade at each join to hide clicks/room-tone steps.
+
+    The default 40 ms is far shorter than the silence kept at part edges,
+    so speech is not overlapped in normal multi-part recordings; it only
+    smooths the join. ``0`` disables crossfading (plain concatenation).
+    """
+    if crossfade_ms <= 0 or len(parts) <= 1:
+        _concat_wavs(parts, out, workdir)
+        return
+    ffmpeg, _ = require_ffmpeg()
+    durations = [probe_duration(p) for p in parts]
+    fade = crossfade_ms / 1000.0
+    if fade >= min(durations):
+        raise TakeMergeError(
+            f"Crossfade of {crossfade_ms} ms is longer than the shortest "
+            f"processed part ({min(durations):.2f}s). Use a smaller "
+            "--crossfade-ms value."
+        )
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y"]
+    for part in parts:
+        cmd += ["-i", str(part)]
+    graph: list[str] = []
+    current = "[0:a]"
+    for i in range(1, len(parts)):
+        label = "[out]" if i == len(parts) - 1 else f"[x{i}]"
+        graph.append(
+            f"{current}[{i}:a]acrossfade=d={fade:.3f}:c1=tri:c2=tri{label}"
+        )
+        current = label
+    cmd += ["-filter_complex", ";".join(graph), "-map", "[out]",
+            "-ac", "2", "-c:a", "pcm_s16le", str(out)]
+    _run_checked(cmd, "Joining parts with crossfades")
+
+
 def _trim_to_segments(path: Path, out: Path,
                       segments: Sequence[tuple[float, float]]) -> None:
     """Write only ``segments`` of ``path`` to ``out``, concatenated."""
@@ -476,8 +672,9 @@ def _trim_to_segments(path: Path, out: Path,
     )
 
 
-def tighten_silences_in_file(path: Path, out: Path, target_pause: float = 0.33,
-                             silence_threshold_db: float = -45.0) -> float:
+def _tighten_silences_detailed(path: Path, out: Path, target_pause: float = 0.33,
+                               silence_threshold_db: float = -45.0
+                               ) -> tuple[float, list[tuple[float, float]]]:
     """Second dead-air pass on an already-joined/mastered file.
 
     Why this exists (Issue #1): the per-part pass detects silence in the
@@ -490,8 +687,8 @@ def tighten_silences_in_file(path: Path, out: Path, target_pause: float = 0.33,
     kept centred in each gap, so soft word endings keep ~target/2 of pad
     on each side and spoken content is never removed.
 
-    Returns seconds of silence removed (0.0 if nothing needed tightening,
-    in which case ``out`` is not written).
+    Returns ``(seconds_removed, keep_segments)``. If nothing needed
+    tightening, ``out`` is not written and the segments cover the file.
     """
     duration = probe_duration(path)
     silences = detect_silences(path, duration, silence_threshold_db,
@@ -500,8 +697,16 @@ def tighten_silences_in_file(path: Path, out: Path, target_pause: float = 0.33,
     kept = sum(end - start for start, end in segments)
     removed = max(0.0, duration - kept)
     if removed < 0.02:
-        return 0.0
+        return 0.0, [(0.0, duration)]
     _trim_to_segments(path, out, segments)
+    return removed, segments
+
+
+def tighten_silences_in_file(path: Path, out: Path, target_pause: float = 0.33,
+                             silence_threshold_db: float = -45.0) -> float:
+    """Wrapper returning only seconds removed (see detailed version)."""
+    removed, _segments = _tighten_silences_detailed(
+        path, out, target_pause, silence_threshold_db)
     return removed
 
 
@@ -525,13 +730,28 @@ def _master_loudnorm(joined: Path, out: Path, preset: Preset) -> Loudness:
     return measured
 
 
-def _encode_mp3(wav: Path, mp3: Path) -> None:
+def _embed_chapters_wav(wav: Path, metadata_file: Path, out: Path) -> None:
     ffmpeg, _ = require_ffmpeg()
     _run_checked(
-        [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav), "-vn",
-         "-c:a", "libmp3lame", "-b:a", "192k", str(mp3)],
-        "Encoding MP3",
+        [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav),
+         "-i", str(metadata_file), "-map", "0:a", "-map_metadata", "1",
+         "-map_chapters", "1", "-ac", "2", "-c:a", "pcm_s16le", str(out)],
+        "Embedding chapters in WAV",
     )
+
+
+def _encode_mp3(wav: Path, mp3: Path,
+                metadata_file: Optional[Path] = None) -> None:
+    ffmpeg, _ = require_ffmpeg()
+    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(wav)]
+    if metadata_file is not None:
+        cmd += ["-i", str(metadata_file), "-map", "0:a",
+                "-map_metadata", "1", "-map_chapters", "1",
+                "-id3v2_version", "3"]
+    else:
+        cmd += ["-vn"]
+    cmd += ["-c:a", "libmp3lame", "-b:a", "192k", str(mp3)]
+    _run_checked(cmd, "Encoding MP3")
 
 
 @dataclass
@@ -550,6 +770,10 @@ class MergeResult:
     qc_pass: bool
     qc_notes: list[str]
     parts: list[dict]
+    crossfade_ms: int = DEFAULT_CROSSFADE_MS
+    chapters: list[dict] = field(default_factory=list)
+    chapters_txt: Optional[str] = None
+    chapters_json: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -557,10 +781,18 @@ class MergeResult:
 
 def merge_parts(parts: Sequence[Path], output: Path, preset: Preset,
                 target_pause: float = 0.33, clean: str = "gentle",
-                make_mp3: bool = True, silence_threshold_db: float = -45.0) -> MergeResult:
+                make_mp3: bool = True, silence_threshold_db: float = -45.0,
+                crossfade_ms: int = DEFAULT_CROSSFADE_MS,
+                chapters: bool = True) -> MergeResult:
     require_ffmpeg()
     if not parts:
         raise TakeMergeError("No parts to merge.")
+    if not 0 <= crossfade_ms <= MAX_CROSSFADE_MS:
+        raise TakeMergeError(
+            f"--crossfade-ms must be between 0 and {MAX_CROSSFADE_MS} "
+            f"(got {crossfade_ms}). 0 disables crossfades; the default "
+            f"{DEFAULT_CROSSFADE_MS} ms only smooths joins."
+        )
     output = output.expanduser()
     if output.suffix.lower() != ".wav":
         output = output.with_suffix(".wav")
@@ -575,6 +807,24 @@ def merge_parts(parts: Sequence[Path], output: Path, preset: Preset,
     median_lufs = compute_gains(analyses)
 
     input_total = sum(a.duration_seconds for a in analyses)
+    chapter_list: list[Chapter] = []
+    # Preflight: processed/mastered WAV copies live in the temp dir
+    # (~0.19 MB per second of audio each). Fail early with a useful
+    # message instead of dying mid-merge on a small /tmp.
+    temp_root = Path(tempfile.gettempdir())
+    try:
+        free_bytes = shutil.disk_usage(temp_root).free
+    except OSError:
+        free_bytes = None
+    estimated_bytes = int(input_total * 48000 * 2 * 2 * 4)
+    if free_bytes is not None and free_bytes < estimated_bytes:
+        raise TakeMergeError(
+            f"Not enough free space in temp directory {temp_root} "
+            f"({free_bytes / 1e6:.0f} MB free, roughly "
+            f"{estimated_bytes / 1e6:.0f} MB needed for this merge). "
+            "Point TMPDIR at a larger disk, e.g. "
+            "TMPDIR=/path/with/space takemerge merge ..."
+        )
     with tempfile.TemporaryDirectory(prefix="takemerge-") as tmp:
         workdir = Path(tmp)
         processed: list[Path] = []
@@ -586,8 +836,16 @@ def merge_parts(parts: Sequence[Path], output: Path, preset: Preset,
             _process_part(part, processed_path, analysis.gain_applied_db, segments, clean)
             processed.append(processed_path)
 
+        processed_durations = [probe_duration(p) for p in processed]
+        fade_seconds = crossfade_ms / 1000.0 if len(processed) > 1 else 0.0
+        chapter_starts: list[float] = []
+        cursor = 0.0
+        for i, duration in enumerate(processed_durations):
+            chapter_starts.append(max(0.0, cursor - i * fade_seconds))
+            cursor += duration
+
         joined = workdir / "joined.wav"
-        _concat_wavs(processed, joined, workdir)
+        _join_wavs(processed, joined, workdir, crossfade_ms)
         mastered = workdir / "mastered.wav"
         _master_loudnorm(joined, mastered, preset)
         # Second dead-air pass (Issue #1): denoise can reveal long pauses
@@ -596,20 +854,45 @@ def merge_parts(parts: Sequence[Path], output: Path, preset: Preset,
         # Bounded loop: each pass only shortens detected silence.
         for pass_no in range(3):
             tightened = workdir / f"tightened-{pass_no}.wav"
-            removed = tighten_silences_in_file(
+            removed, keep_segments = _tighten_silences_detailed(
                 mastered, tightened, target_pause, silence_threshold_db)
             if removed < 0.02:
                 break
             kept_total -= removed
+            # Keep chapter starts truthful after silence removal.
+            chapter_starts = [
+                map_timestamp_through_segments(start, keep_segments)
+                for start in chapter_starts
+            ]
             remastered = workdir / f"remastered-{pass_no}.wav"
             _master_loudnorm(tightened, remastered, preset)
             mastered = remastered
+        if chapters:
+            chapter_list = build_chapters(
+                list(parts), chapter_starts, probe_duration(mastered))
+            metadata_file = write_ffmetadata(
+                chapter_list, workdir / "chapters.ffmetadata")
+            embedded = workdir / "mastered-chapters.wav"
+            _embed_chapters_wav(mastered, metadata_file, embedded)
+            write_wav_cue_chapters(embedded, chapter_list)
+            mastered = embedded
         shutil.copyfile(mastered, output)
+
+    chapters_txt: Optional[Path] = None
+    chapters_json: Optional[Path] = None
+    if chapters and chapter_list:
+        chapters_txt, chapters_json = write_chapter_files(chapter_list, output)
 
     mp3_path: Optional[Path] = None
     if make_mp3:
         mp3_path = output.with_suffix(".mp3")
-        _encode_mp3(output, mp3_path)
+        if chapters and chapter_list:
+            with tempfile.TemporaryDirectory(prefix="takemerge-") as tmp:
+                metadata_file = write_ffmetadata(
+                    chapter_list, Path(tmp) / "chapters.ffmetadata")
+                _encode_mp3(output, mp3_path, metadata_file)
+        else:
+            _encode_mp3(output, mp3_path)
 
     final = measure_loudness(output, preset.target_lufs, preset.true_peak_dbtp)
     final_duration = probe_duration(output)
@@ -650,6 +933,10 @@ def merge_parts(parts: Sequence[Path], output: Path, preset: Preset,
         qc_pass=qc_pass,
         qc_notes=notes,
         parts=[a.to_dict() for a in analyses],
+        crossfade_ms=crossfade_ms,
+        chapters=[c.to_dict() for c in chapter_list],
+        chapters_txt=str(chapters_txt) if chapters_txt else None,
+        chapters_json=str(chapters_json) if chapters_json else None,
     )
 
 
@@ -679,6 +966,8 @@ def write_reports(result: MergeResult, report_prefix: Path) -> tuple[Path, Path]
         f"(inputs totalled {result.input_total_duration_seconds:.2f}s; "
         f"{result.silence_removed_seconds:.2f}s of over-long silence tightened)",
         f"- **Median part loudness before gain-matching:** {result.median_part_lufs} LUFS",
+        f"- **Join crossfade:** {result.crossfade_ms} ms"
+        + (" (disabled)" if result.crossfade_ms == 0 else ""),
         "",
         "## Parts",
         "",
@@ -692,6 +981,21 @@ def write_reports(result: MergeResult, report_prefix: Path) -> tuple[Path, Path]
             f"{part['integrated_lufs']} | {part['gain_applied_db']:+.2f} dB | "
             f"{len(part['long_silences'])} | {warnings} |"
         )
+    if result.chapters:
+        lines += ["", "## Chapters", "",
+                  "| # | Start | End | Title | Source part |",
+                  "|---|-------|-----|-------|-------------|"]
+        for chapter in result.chapters:
+            lines.append(
+                f"| {chapter['index']} | {format_timestamp(chapter['start_seconds'])} "
+                f"({chapter['start_seconds']:.2f}s) | "
+                f"{format_timestamp(chapter['end_seconds'])} | {chapter['title']} | "
+                f"{chapter['source_part']} |"
+            )
+        if result.chapters_txt:
+            lines += ["", f"Chapter files: `{result.chapters_txt}` (YouTube format), "
+                      f"`{result.chapters_json}` (Podcasting 2.0 JSON). "
+                      "Chapters are also embedded in the WAV/MP3 metadata."]
     lines += ["", "## QC notes", ""]
     lines += [f"- {note}" for note in result.qc_notes]
     lines += [
@@ -725,7 +1029,15 @@ def doctor_report() -> list[tuple[str, bool, str]]:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
         proc = _run([ffmpeg, "-hide_banner", "-filters"])
-        for filt in ("loudnorm", "silencedetect", "afftdn", "deesser", "acompressor"):
+        for filt in ("loudnorm", "silencedetect", "afftdn", "deesser", "acompressor", "acrossfade"):
             rows.append((f"filter:{filt}", filt in proc.stdout,
                          "available" if filt in proc.stdout else "missing in this ffmpeg build"))
+    temp_root = Path(tempfile.gettempdir())
+    try:
+        free_gb = shutil.disk_usage(temp_root).free / 1e9
+        rows.append(("temp directory", free_gb > 0.2,
+                     f"{temp_root} ({free_gb:.1f} GB free; set TMPDIR to a "
+                     "larger disk for long merges if this is small)"))
+    except OSError:
+        rows.append(("temp directory", False, f"{temp_root} (could not check free space)"))
     return rows
