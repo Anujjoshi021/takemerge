@@ -185,7 +185,7 @@ Override with `--target-lufs` and `--true-peak`.
 Useful flags: `--preset`, `--pause SECONDS`, `--clean off|gentle|strong`,
 `--no-clean`, `--mp3/--no-mp3`, `--crossfade-ms MS` (default 40, `0`
 disables), `--chapters/--no-chapters`, `--report [PREFIX]`, `--no-report`,
-`--order FILE`, `--dry-run`, `--silence-threshold DB`.
+`--order FILE`, `--dry-run`, `-q/--quiet`, `--silence-threshold DB`.
 Run `takemerge merge --help` for the full list.
 
 ## How is this different?

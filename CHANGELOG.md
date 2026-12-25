@@ -4,6 +4,14 @@ All notable changes to TakeMerge are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Quiet mode (`-q` / `--quiet`) on `takemerge merge` for scripted and scheduled
+  runs: suppresses progress and per-part listings, printing only errors and a
+  single final result line (output path and QC PASS/FAIL) while preserving
+  existing exit codes.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
