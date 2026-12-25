@@ -89,10 +89,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
+    quiet = getattr(args, "quiet", False)
     parts = _resolve_parts(args)
-    _print_order(parts)
+    if not quiet:
+        _print_order(parts)
     if args.dry_run:
-        print("\nDry run: order preview only, nothing merged.")
+        if not quiet:
+            print("\nDry run: order preview only, nothing merged.")
         return 0
 
     base = PRESETS[args.preset]
@@ -105,10 +108,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
     )
     clean = "off" if args.no_clean else args.clean
 
-    print(f"\nMerging with preset '{preset.name}' "
-          f"({preset.target_lufs} LUFS, ceiling {preset.true_peak_dbtp} dBTP), "
-          f"pause {args.pause}s, clean={clean}, "
-          f"crossfade={args.crossfade_ms}ms, chapters={'on' if args.chapters else 'off'} …")
+    if not quiet:
+        print(f"\nMerging with preset '{preset.name}' "
+              f"({preset.target_lufs} LUFS, ceiling {preset.true_peak_dbtp} dBTP), "
+              f"pause {args.pause}s, clean={clean}, "
+              f"crossfade={args.crossfade_ms}ms, chapters={'on' if args.chapters else 'off'} …")
     result = merge_parts(
         parts,
         Path(args.output),
@@ -120,6 +124,20 @@ def cmd_merge(args: argparse.Namespace) -> int:
         crossfade_ms=args.crossfade_ms,
         chapters=args.chapters,
     )
+
+    report_paths: tuple[Path, Path] | None = None
+    if not args.no_report:
+        if args.report and args.report != "auto":
+            prefix = Path(args.report).expanduser()
+            if prefix.suffix in (".json", ".md"):
+                prefix = prefix.with_suffix("")
+        else:
+            prefix = Path(result.output_wav).with_suffix(".qc")
+        report_paths = write_reports(result, prefix)
+
+    if quiet:
+        print(f"{result.output_wav}  QC {'PASS' if result.qc_pass else 'FAIL'}")
+        return 0 if result.qc_pass else 2
 
     print("\nParts:")
     for i, part in enumerate(result.parts, start=1):
@@ -146,14 +164,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
     for note in result.qc_notes:
         print(f"  - {note}")
 
-    if not args.no_report:
-        if args.report and args.report != "auto":
-            prefix = Path(args.report).expanduser()
-            if prefix.suffix in (".json", ".md"):
-                prefix = prefix.with_suffix("")
-        else:
-            prefix = Path(result.output_wav).with_suffix(".qc")
-        json_path, md_path = write_reports(result, prefix)
+    if report_paths is not None:
+        json_path, md_path = report_paths
         print(f"QC report: {md_path}\n           {json_path}")
     return 0 if result.qc_pass else 2
 
@@ -206,6 +218,9 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--no-report", action="store_true", help="Skip the QC report.")
     merge.add_argument("--dry-run", action="store_true",
                        help="Only preview the part order.")
+    merge.add_argument("-q", "--quiet", action="store_true",
+                       help="Suppress progress and per-part output; print only "
+                            "errors and the final one-line result.")
     merge.set_defaults(func=cmd_merge)
     return parser
 
