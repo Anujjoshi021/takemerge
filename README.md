@@ -7,6 +7,8 @@
 
 **Record in parts. Publish as one.**
 
+![TakeMerge demo: pip install, one merge command, QC PASS](docs/demo.gif)
+
 You record your voiceover in pieces — `part1`, `part2`, … `part12`, an intro,
 an outro. One part is quiet because you leaned back. Another has a 4-second
 gap while you found your place in the script. Joining them by hand in an
