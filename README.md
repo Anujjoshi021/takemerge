@@ -3,6 +3,7 @@
 [![CI](https://github.com/Anujjoshi021/takemerge/actions/workflows/ci.yml/badge.svg)](https://github.com/Anujjoshi021/takemerge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![PyPI](https://img.shields.io/pypi/v/takemerge.svg)](https://pypi.org/project/takemerge/)
 
 **Record in parts. Publish as one.**
 
@@ -59,14 +60,19 @@ First install ffmpeg if you don't have it:
 | Ubuntu/Debian | `sudo apt install ffmpeg` |
 | Windows | `winget install Gyan.FFmpeg` (then reopen your terminal) |
 
-Then install from source (PyPI release is planned; until then this is the
-supported route):
+Then install TakeMerge from PyPI:
+
+```bash
+pip install takemerge
+takemerge doctor   # verifies Python, ffmpeg and required filters
+```
+
+Prefer the latest development version? Install from source:
 
 ```bash
 git clone https://github.com/Anujjoshi021/takemerge.git
 cd takemerge
 pip install -e .
-takemerge doctor   # verifies Python, ffmpeg and required filters
 ```
 
 ## Quickstart
@@ -240,7 +246,7 @@ it before starting.
 
 - [x] Per-part crossfades at joins (`--crossfade-ms`, shipped in v0.2.0)
 - [x] Chapter markers from part boundaries (shipped in v0.2.0)
-- [ ] PyPI release (`pip install takemerge`)
+- [x] PyPI release (`pip install takemerge`, shipped with v0.2.0)
 - [ ] Loudness-range (LRA) reporting and optional gentle levelling
 - [ ] `--watch` folder mode for record-and-drop workflows
 - [ ] Windows/macOS packaged binaries for non-Python creators
